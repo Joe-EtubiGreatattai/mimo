@@ -86,6 +86,7 @@ class Engine extends EventEmitter {
   start() {
     this.readDisk();
     this.add('paw', 'Mimo started — watching every minute');
+    this.removeDangerousPlaces();
     this.notify(`Woof! Mimo is on duty 🐶 You have ${this.free} GB free. I'll check every minute.`);
     this.timers.push(setInterval(() => this.check(), 60_000));
     this.timers.push(setInterval(() => this.remoteTick(), 5_000));
@@ -139,7 +140,38 @@ class Engine extends EventEmitter {
   enabledPlaces() { return this.placesAll().filter((p) => this.isOn(p)); }
   setPlace(id, on) { this.s.enabled[id] = on; this.save(); this.findings = this.findings.filter((f) => f.id !== id); this.selected.delete(id); this.changed(); }
   setDays(id, d) { this.s.days[id] = Math.max(1, Math.min(730, Math.round(d))); this.save(); this.findings = this.findings.filter((f) => f.id !== id); this.changed(); }
+  // ---------- safety: folders Mimo must never clean ----------
+  // Apps keep sign-ins, settings and data in these. Cleaning them logs people out of email and apps.
+  protectionReason(dir) {
+    const home = path.resolve(this.home), p = path.resolve(dir);
+    const rel = path.relative(home, p);
+    if (!rel) return 'This is your whole user folder.';
+    if (rel.startsWith('..') || path.isAbsolute(rel)) return 'Mimo only cleans folders inside your user folder.';
+    const parts = rel.split(/[\\/]+/), top = parts[0].toLowerCase();
+    if (parts.length === 1) return 'Main folders in your user folder hold apps’ sign-ins, settings and your files. Pick a folder inside it instead.';
+    if (!IS_LINUX && top === 'appdata') {
+      if (parts.length >= 4 && parts[1].toLowerCase() === 'local' && parts[2].toLowerCase() === 'temp') return null;
+      return 'Apps keep sign-ins, settings and data in AppData. Cleaning it can log you out of email and apps.';
+    }
+    if (IS_LINUX && ['.config', '.local', '.mozilla', '.thunderbird', '.pki', 'snap', '.var'].includes(top)) return 'Apps keep sign-ins, settings and data here. Cleaning it can log you out of email and apps.';
+    // Hidden folders belong to apps and tools, which keep logins there. Only known download caches inside them can be cleaned.
+    const cacheHomes = ['.cache', '.npm', '.gradle', '.pub-cache', '.cocoapods', '.m2', '.yarn', '.pnpm-store', '.bun', '.cargo', '.nuget'];
+    if (top.startsWith('.') && !cacheHomes.includes(top)) return `Apps keep logins and settings in hidden folders like ${parts[0]}. Cleaning it can sign you out.`;
+    return null;
+  }
+  removeDangerousPlaces() {
+    const bad = this.s.customPlaces.filter((c) => this.protectionReason(c.paths[0]));
+    if (!bad.length) return;
+    this.s.customPlaces = this.s.customPlaces.filter((c) => !bad.includes(c));
+    for (const c of bad) delete this.s.enabled[c.id];
+    this.save();
+    const names = bad.map((c) => c.name).join(', ');
+    this.add('lock', `Stopped cleaning ${names} — apps keep sign-ins there`);
+    this.notify(`I've stopped cleaning ${names}. Apps keep sign-ins and settings in those folders, so cleaning them could log you out. Sorry about that 🐾`);
+  }
   addCustomPlace(dir, clearEverything) {
+    const why = this.protectionReason(dir);
+    if (why) { this.add('lock', `Didn't add ${path.basename(dir)}: ${why}`); this.notify(`I won't clean ${path.basename(dir)} 🐾 ${why}`); return false; }
     const id = 'custom:' + dir;
     if (this.s.customPlaces.some((c) => c.id === id)) return;
     const name = path.basename(dir) || dir;
@@ -346,7 +378,8 @@ class Engine extends EventEmitter {
 
   async clean(ids, trigger = 'review') {
     if (this.isCleaning) return;
-    const work = this.findings.filter((f) => ids.includes(f.id));
+    // Your own folders are only ever cleaned when you approve them, never automatically.
+    const work = this.findings.filter((f) => ids.includes(f.id) && !(trigger === 'auto' && f.place.custom));
     if (!work.length) { this.add('check', 'Nothing to clean'); return; }
     this.isCleaning = true; this.changed();
     const before = this.readDisk();
@@ -584,7 +617,8 @@ class Engine extends EventEmitter {
       places: this.placesAll().map((p) => ({ id: p.id, name: p.name, icon: p.icon, on: this.isOn(p), bytes: this.knownSize(p), detail: describe(p, p.days), days: p.days,
         usesDays: ['older', 'installers', 'nodeModules'].includes(p.mode), custom: !!p.custom, permanent: !!p.permanent,
         path: p.custom ? p.paths[0] : null, count: p.mode === 'nodeModules' && this.map ? this.map.nodeModules.length : null })),
-      map: this.map ? { date: this.map.date, folders: this.map.folders, totalBytes: this.map.totalBytes, tree: this.map.tree } : null,
+      map: this.map ? { date: this.map.date, folders: this.map.folders, totalBytes: this.map.totalBytes,
+        tree: this.map.tree.map((n) => ({ ...n, children: n.children.map((c) => ({ ...c, locked: this.protectionReason(c.path) })) })) } : null,
       activity: this.activity.slice(0, 40),
       settings: { cleanBelowGB: this.s.cleanBelowGB, askFirst: this.s.askFirst, reportMinutes: this.s.reportMinutes, countInstall: this.s.countInstall, startAtLogin: this.s.startAtLogin, autoUpdate: this.s.autoUpdate !== false },
       updateStatus: this.updateStatus || '',

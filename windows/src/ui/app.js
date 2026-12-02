@@ -169,7 +169,7 @@
             <div class="kids">${n.children.map((c) => {
               const cov = covered(c.path), mineAlready = S.places.some((p) => p.custom && p.path === c.path);
               return `<div class="kid"><span class="grow" title="${esc(c.path)}">${esc(c.path.slice(home.length + 1))}</span><span class="sub">${fmt(c.bytes)}</span>
-                ${cov ? `<span class="covered">${esc(cov.name)}</span>` : mineAlready ? `<span class="covered">Yours</span>` : `<button class="iconbtn" title="Add as a cleaning place" data-add="${esc(c.path)}">${icon('plus')}</button>`}
+                ${cov ? `<span class="covered">${esc(cov.name)}</span>` : mineAlready ? `<span class="covered">Yours</span>` : c.locked ? `<span class="iconbtn" title="Mimo won’t clean this. ${esc(c.locked)}">${icon('lock')}</span>` : `<button class="iconbtn" title="Add as a cleaning place" data-add="${esc(c.path)}">${icon('plus')}</button>`}
                 <button class="iconbtn" title="Show in ${S.fileManager || 'Explorer'}" data-reveal="${esc(c.path)}">${icon('eye')}</button></div>`;
             }).join('')}</div>
           </details>`).join('')}

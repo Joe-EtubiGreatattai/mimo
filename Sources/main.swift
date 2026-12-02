@@ -147,7 +147,21 @@ struct Finding: Identifiable {
     var bytes: Int64 { items.reduce(0) { $0 + $1.bytes } }
 }
 
-enum MimoTab: String, CaseIterable, Identifiable { case overview = "Overview", review = "Review", places = "Places", settings = "Settings"; var id: String { rawValue } }
+enum MimoTab: String, CaseIterable, Identifiable { case overview = "Overview", review = "Review", places = "Places", deep = "Deep clean", settings = "Settings"; var id: String { rawValue } }
+
+/// Something big the deep clean found. Never cleaned automatically: only what you tick.
+struct DeepItem: Identifiable {
+    enum Kind { case log, simRuntime, oldSimDownload, simDevices }
+    let id: String
+    let kind: Kind
+    let title: String
+    let detail: String
+    let path: String
+    let bytes: Int64
+    var needsPassword = false
+    var runtimeID: String? = nil
+    var preselected = true
+}
 
 func fmt(_ b: Int64) -> String { ByteCountFormatter.string(fromByteCount: b, countStyle: .file) }
 
@@ -176,6 +190,13 @@ final class Mimo: ObservableObject {
     @Published var lastReport = Date()
     @Published var notificationsAllowed = true
     @Published var fullDiskAccess = false
+    // deep clean
+    @Published var deepItems: [DeepItem] = []
+    @Published var deepSelected: Set<String> = []
+    @Published var isDeepScanning = false
+    @Published var isDeepCleaning = false
+    @Published var deepScanned = false
+    @Published var deepStatus = ""
     /// True when Mimo was started by login or by his own update rather than by the user.
     var quietLaunch = false
 
@@ -245,13 +266,14 @@ final class Mimo: ObservableObject {
             return try? dec.decode(MapResult.self, from: data)
         }
 
-        if SMAppService.mainApp.status != .enabled { try? SMAppService.mainApp.register() }
+        if ProcessInfo.processInfo.environment["MIMO_TEST_DEEP"] == nil, SMAppService.mainApp.status != .enabled { try? SMAppService.mainApp.register() }
         fullDiskAccess = checkFullDiskAccess()
         quietLaunch = d.string(forKey: "justUpdatedTo") != nil
             || ProcessInfo.processInfo.systemUptime < 300
             || ProcessInfo.processInfo.environment["MIMO_TEST_UPDATE_DMG"] != nil
         readDisk()
         add("pawprint.fill", "Mimo started — watching every minute")
+        removeDangerousPlaces()
         log("Full Disk Access: \(fullDiskAccess ? "on" : "off, skipping guarded folders quietly")\(quietLaunch ? " · quiet start" : "")")
         UNUserNotificationCenter.current().delegate = NotificationDelegate.shared
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { ok, _ in
@@ -278,6 +300,22 @@ final class Mimo: ObservableObject {
             DispatchQueue.main.asyncAfter(deadline: .now() + 3) { self.installUpdate(dmg: URL(fileURLWithPath: env), version: "test") }
         }
         if d.bool(forKey: "remoteOn") { DispatchQueue.main.asyncAfter(deadline: .now() + 4) { self.startRemoteLoop() } }
+        if let out = ProcessInfo.processInfo.environment["MIMO_TEST_DEEP"] {
+            // test hook: run the deep scan only (cleans nothing), write what it found, then quit
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.deepScan() }
+            Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { t in
+                guard self.deepScanned, !self.isDeepScanning else { return }
+                t.invalidate()
+                let lines = self.deepItems.map { "\(fmt($0.bytes))\t\($0.kind)\t\($0.title)\t\($0.path)\tpreselected=\($0.preselected)" }
+                let probe = ["/Users/x/Library", self.home.path, self.home.appendingPathComponent("Library/Application Support").path,
+                             self.home.appendingPathComponent(".codex").path, self.home.appendingPathComponent("Documents/Mimo/repo/dist").path,
+                             self.home.appendingPathComponent("Library/Caches/com.foo").path]
+                    .map { "\($0) -> \(self.protectionReason($0) ?? "ALLOWED")" }
+                try? (["DEEP SCAN RESULTS (\(self.deepItems.count))"] + lines + ["PROTECTION"] + probe + ["custom places now: \(self.customPlaces.map { $0.path })", "TEST DONE"])
+                    .joined(separator: "\n").write(toFile: out, atomically: true, encoding: .utf8)
+                NSApp.terminate(nil)
+            }
+        }
     }
 
     // MARK: install count
@@ -506,7 +544,49 @@ final class Mimo: ObservableObject {
         return map?.known[t.id]
     }
 
+    // MARK: safety: folders Mimo must never clean
+    // Apps keep sign-ins, settings and data in these. Cleaning them logs you out of email and apps
+    // (this happened in Mimo 1.5.3 when Library and Application Support were added as places).
+
+    /// Why Mimo refuses to clean this folder, or nil when it's fine to add as one of your places.
+    func protectionReason(_ path: String) -> String? {
+        let p = (path as NSString).standardizingPath
+        let h = home.path
+        if p == h { return "This is your whole home folder." }
+        guard p.hasPrefix(h + "/") else { return "Mimo only cleans folders inside your home folder." }
+        let parts = p.dropFirst(h.count + 1).split(separator: "/").map(String.init)
+        if parts.count == 1 { return "Main folders in your home hold apps' sign-ins, settings and your files. Pick a folder inside it instead." }
+        if parts[0] == "Library" {
+            if parts.count >= 3 && (parts[1] == "Caches" || parts[1] == "Logs") { return nil }
+            return "Apps keep sign-ins, settings and data in Library. Cleaning it can log you out of email and apps."
+        }
+        // Hidden folders in your home belong to apps and tools, which keep logins there (.codex, .trae, .ssh…).
+        // Only known download caches inside them can be cleaned.
+        let cacheHomes: Set<String> = [".cache", ".npm", ".gradle", ".pub-cache", ".cocoapods", ".m2", ".yarn", ".pnpm-store", ".bun", ".cargo", ".nuget"]
+        if parts[0].hasPrefix(".") && !cacheHomes.contains(parts[0]) { return "Apps keep logins and settings in hidden folders like \(parts[0]). Cleaning it can sign you out." }
+        if parts.contains(where: { $0 == "Keychains" || $0.hasSuffix(".photoslibrary") }) { return "This holds passwords or your photo library." }
+        return nil
+    }
+
+    /// Takes any dangerous folder off the cleaning list (people who added one before 1.5.4) and says so.
+    func removeDangerousPlaces() {
+        let bad = customPlaces.filter { protectionReason($0.path) != nil }
+        guard !bad.isEmpty else { return }
+        customPlaces.removeAll { t in bad.contains { $0.id == t.id } }
+        for t in bad { enabled[t.id] = nil }
+        let names = bad.map { $0.name }.joined(separator: ", ")
+        add("lock.shield.fill", "Stopped cleaning \(names) — apps keep sign-ins there")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
+            self.notify("I've stopped cleaning \(names). Apps keep sign-ins and settings in those folders, so cleaning them could log you out. Sorry about that 🐾")
+        }
+    }
+
     func addCustomPlace(path: String, clearEverything: Bool) {
+        if let why = protectionReason(path) {
+            add("lock.shield.fill", "Didn't add \((path as NSString).lastPathComponent): \(why)")
+            notify("I won't clean \((path as NSString).lastPathComponent) 🐾 \(why)")
+            return
+        }
         let id = "custom:" + path
         guard !customPlaces.contains(where: { $0.id == id }) else { return }
         let name = (path as NSString).lastPathComponent
@@ -600,9 +680,10 @@ final class Mimo: ObservableObject {
                 markLowSpaceTry()
                 scan {
                     // Only clean when there's something worth clearing; otherwise say so once and wait.
-                    guard self.foundBytes >= 200_000_000 else {
+                    let autoBytes = self.findings.filter { !$0.target.custom }.reduce(Int64(0)) { $0 + $1.bytes }
+                    guard autoBytes >= 200_000_000 else {
                         self.add("checkmark.circle", "Below your \(self.cleanBelowGB) GB level, but nothing big left to clear")
-                        self.notify("You're at \(self.freeGB) GB, below your \(self.cleanBelowGB) GB level, and I've already cleared what I safely can 🐾 Lower your level or add places in Settings. I'll check again in a few hours.")
+                        self.notify("You're at \(self.freeGB) GB, below your \(self.cleanBelowGB) GB level, and I've already cleared what I safely can 🐾 Try Deep clean in my window: it finds runaway log files and old iPhone simulators. I'll check again in a few hours.")
                         return
                     }
                     self.add("exclamationmark.triangle.fill", "Low on space (\(self.freeGB) GB) — started cleaning")
@@ -750,7 +831,7 @@ final class Mimo: ObservableObject {
         scan {
             guard !self.findings.isEmpty else {
                 self.add("checkmark.circle", "Looked for things to clean — found nothing")
-                if reason == .manual { self.notify("I sniffed around and found nothing to clean 🐶") }
+                if reason == .manual { self.notify("I sniffed around and found nothing to clean 🐶 For bigger hidden things, try Deep clean.") }
                 return
             }
             self.selected = Set(self.findings.map { $0.id })
@@ -874,7 +955,8 @@ final class Mimo: ObservableObject {
 
     func clean(ids: Set<String>, trigger: String = "review") {
         guard !isCleaning else { return }
-        let work = findings.filter { ids.contains($0.id) }
+        // Your own folders are only ever cleaned when you approve them, never automatically.
+        let work = findings.filter { ids.contains($0.id) && !(trigger == "auto" && $0.target.custom) }
         guard !work.isEmpty else { add("checkmark.circle", "Nothing to clean"); return }
         isCleaning = true
         tab = .overview
@@ -909,6 +991,196 @@ final class Mimo: ObservableObject {
                 self.add("checkmark.seal.fill", "Cleaned \(names) — cleared \(fmt(clearedTotal))")
                 self.notify("Good boy report 🐾 Cleared \(fmt(clearedTotal)) — you now have \(self.freeGB) GB free.")
                 self.scan()
+            }
+        }
+    }
+
+    // MARK: deep clean
+    // Looks past everyday caches for the big hidden things: log files that have grown out of control
+    // (a database log reached 46 GB on one Mac) and old iPhone simulators Xcode no longer uses.
+    // Only runs when you ask, and only cleans what you tick.
+
+    static let minLogBytes: Int64 = 500_000_000
+    var deepSelectedBytes: Int64 { deepItems.filter { deepSelected.contains($0.id) }.reduce(0) { $0 + $1.bytes } }
+    var deepFoundBytes: Int64 { deepItems.reduce(0) { $0 + $1.bytes } }
+
+    func deepScan() {
+        guard !isDeepScanning, !isDeepCleaning else { return }
+        isDeepScanning = true; deepItems = []; deepSelected = []
+        deepStatus = "Looking for runaway log files…"
+        fullDiskAccess = checkFullDiskAccess()
+        let fda = fullDiskAccess
+        DispatchQueue.global(qos: .utility).async {
+            var out = self.findBigLogs(fda: fda)
+            DispatchQueue.main.async { self.deepStatus = "Checking iPhone simulators…" }
+            out += self.findSimulatorLeftovers()
+            out.sort { $0.bytes > $1.bytes }
+            DispatchQueue.main.async {
+                self.deepItems = out
+                self.deepSelected = Set(out.filter { $0.preselected }.map { $0.id })
+                self.isDeepScanning = false; self.deepScanned = true; self.deepStatus = ""
+                self.add("magnifyingglass.circle.fill", out.isEmpty ? "Deep clean: nothing big hiding" : "Deep clean: found \(fmt(self.deepFoundBytes)) you could clear")
+            }
+        }
+    }
+
+    /// Log files only: names like app.log, mongod.log, server.out, app.log.1.
+    func isLogName(_ name: String) -> Bool {
+        let l = name.lowercased()
+        return l.hasSuffix(".log") || l.hasSuffix(".out") || l.hasSuffix(".err") || l.hasSuffix(".log.txt")
+            || l.range(of: #"\.log\.[0-9]+$"#, options: .regularExpression) != nil
+    }
+
+    /// A log file Mimo may empty: a big, writable log, not inside macOS itself.
+    func isSafeLog(_ path: String) -> Bool {
+        let p = (path as NSString).resolvingSymlinksInPath
+        let blocked = ["/System/", "/bin/", "/sbin/", "/usr/bin/", "/usr/sbin/", "/usr/lib/", "/Applications/"]
+        return isLogName((p as NSString).lastPathComponent) && !blocked.contains { p.hasPrefix($0) }
+            && FileManager.default.isWritableFile(atPath: p)
+    }
+
+    func findBigLogs(fda: Bool) -> [DeepItem] {
+        let fm = FileManager.default
+        let keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey, .totalFileAllocatedSizeKey, .fileSizeKey]
+        var seen = Set<String>(), out: [DeepItem] = []
+        func consider(_ f: URL) {
+            guard isLogName(f.lastPathComponent),
+                  let r = try? f.resourceValues(forKeys: Set(keys)), r.isRegularFile == true, r.isSymbolicLink != true else { return }
+            let bytes = Int64(r.totalFileAllocatedSize ?? r.fileSize ?? 0)
+            let p = f.resolvingSymlinksInPath().path
+            guard bytes >= Mimo.minLogBytes, !seen.contains(p), isSafeLog(p) else { return }
+            seen.insert(p)
+            let shown = p.replacingOccurrences(of: home.path, with: "~")
+            let who = p.lowercased().contains("mongo") ? "A database (MongoDB) log" : p.lowercased().contains("postgres") ? "A database (PostgreSQL) log" : "A log file"
+            out.append(DeepItem(id: "log:" + p, kind: .log, title: f.lastPathComponent,
+                                detail: "\(who) that has grown huge. Emptying it removes old log text only; the file and your data stay. Path: \(shown)",
+                                path: p, bytes: bytes))
+        }
+        // Where servers and command-line tools usually write logs
+        for root in ["/private/tmp", "/private/var/tmp", "/usr/local/var", "/opt/homebrew/var", home.appendingPathComponent("Library/Logs").path] {
+            guard let e = fm.enumerator(at: URL(fileURLWithPath: root), includingPropertiesForKeys: keys, options: [.skipsPackageDescendants], errorHandler: { _, _ in true }) else { continue }
+            for case let f as URL in e {
+                if e.level > 5 { e.skipDescendants(); continue }
+                consider(f)
+            }
+        }
+        // Your home folder: projects and servers you run (skips heavy and private folders)
+        let skip: Set<String> = ["node_modules", ".git", ".Trash", "Pods", "DerivedData", ".photoslibrary"]
+        if let e = fm.enumerator(at: home, includingPropertiesForKeys: keys, options: [.skipsPackageDescendants], errorHandler: { _, _ in true }) {
+            for case let f as URL in e {
+                let n = f.lastPathComponent
+                if skip.contains(n) || (e.level == 1 && n == "Library") || (!fda && isGuarded(f.path)) || e.level > 8 { e.skipDescendants(); continue }
+                consider(f)
+            }
+        }
+        return out
+    }
+
+    /// Runs a command-line tool and returns its exit code and output (never prompts).
+    func runTool(_ exe: String, _ args: [String]) -> (code: Int32, out: String) {
+        let p = Process(); p.executableURL = URL(fileURLWithPath: exe); p.arguments = args
+        let pipe = Pipe(); p.standardOutput = pipe; p.standardError = Pipe()
+        do { try p.run() } catch { return (-1, "") }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return (p.terminationStatus, String(data: data, encoding: .utf8) ?? "")
+    }
+
+    /// Every string in a JSON value (used to find which simulator files Xcode still points at).
+    private func allStrings(_ v: Any) -> [String] {
+        if let s = v as? String { return [s] }
+        if let a = v as? [Any] { return a.flatMap { allStrings($0) } }
+        if let d = v as? [String: Any] { return d.values.flatMap { allStrings($0) } }
+        return []
+    }
+
+    static let simAssetsRoot = "/System/Library/AssetsV2"
+    func isSafeSimAsset(_ path: String) -> Bool {
+        path.range(of: #"^/System/Library/AssetsV2/com_apple_MobileAsset_[A-Za-z]+SimulatorRuntime/[0-9a-f]{40}\.asset$"#, options: .regularExpression) != nil
+    }
+
+    func findSimulatorLeftovers() -> [DeepItem] {
+        // Only with Xcode or its command-line tools installed; `xcode-select -p` never shows an install prompt.
+        guard runTool("/usr/bin/xcode-select", ["-p"]).code == 0 else { return [] }
+        var out: [DeepItem] = []
+        guard let data = runTool("/usr/bin/xcrun", ["simctl", "runtime", "list", "-j"]).out.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
+        let runtimes: [(id: String, info: [String: Any])] = json.compactMap { e in (e.value as? [String: Any]).map { (id: e.key, info: $0) } }
+
+        // Old simulator downloads in /System/Library/AssetsV2 are protected by macOS (even with your password),
+        // so Mimo doesn't offer them: it only lists things it can really remove.
+        // 2. Installed simulators you haven't opened in 90 days (not ticked; the newest of each kind is kept)
+        let iso = ISO8601DateFormatter(); iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let iso2 = ISO8601DateFormatter()
+        let newestByPlatform = Dictionary(grouping: runtimes, by: { ($0.info["platformIdentifier"] as? String) ?? "" })
+            .compactMapValues { list in list.max { (($0.info["version"] as? String) ?? "").compare(($1.info["version"] as? String) ?? "", options: .numeric) == .orderedAscending }?.id }
+        for r in runtimes where (r.info["deletable"] as? Bool) == true && !newestByPlatform.values.contains(r.id) {
+            let used = (r.info["lastUsedAt"] as? String).flatMap { iso.date(from: $0) ?? iso2.date(from: $0) }
+            guard used.map({ Date().timeIntervalSince($0) > 90 * 86_400 }) ?? true else { continue }
+            let bytes = (r.info["sizeBytes"] as? NSNumber)?.int64Value ?? 0
+            guard bytes > 0 else { continue }
+            let name = "\((r.info["platformIdentifier"] as? String)?.components(separatedBy: ".").last?.replacingOccurrences(of: "simulator", with: "") ?? "iOS") \(r.info["version"] as? String ?? "")"
+            out.append(DeepItem(id: "simruntime:" + r.id, kind: .simRuntime, title: "Unused simulator: \(name)",
+                                detail: "You haven't used this simulator in over 90 days. Xcode can download it again if you need it.",
+                                path: "", bytes: bytes, runtimeID: r.id, preselected: false))
+        }
+
+        // 3. Simulators for iOS versions that are no longer installed
+        if let d = runTool("/usr/bin/xcrun", ["simctl", "list", "devices", "unavailable", "-j"]).out.data(using: .utf8),
+           let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any], let devs = j["devices"] as? [String: Any] {
+            let paths = devs.values.compactMap { $0 as? [[String: Any]] }.flatMap { $0 }.compactMap { $0["dataPath"] as? String }
+            let bytes = paths.reduce(Int64(0)) { $0 + size(of: URL(fileURLWithPath: $1).deletingLastPathComponent()) }
+            if bytes >= 200_000_000 {
+                out.append(DeepItem(id: "simdevices", kind: .simDevices, title: "Simulators you can't open any more",
+                                    detail: "\(paths.count) simulator\(paths.count == 1 ? "" : "s") for iOS versions that are no longer installed.",
+                                    path: "", bytes: bytes))
+            }
+        }
+        return out
+    }
+
+    /// Empties a file without deleting it, so a running server keeps writing to the same (now small) file.
+    func emptyFile(_ path: String) -> Bool {
+        guard let h = FileHandle(forWritingAtPath: path) else { return false }
+        defer { try? h.close() }
+        do { try h.truncate(atOffset: 0); return true } catch { return false }
+    }
+
+    func deepClean() {
+        let work = deepItems.filter { deepSelected.contains($0.id) }
+        guard !work.isEmpty, !isDeepCleaning, !isCleaning else { return }
+        isDeepCleaning = true; deepStatus = "Cleaning…"
+        let before = freeGB
+        add("sparkles", "Deep clean: you approved \(fmt(deepSelectedBytes))")
+        DispatchQueue.global(qos: .utility).async {
+            var done = Set<String>(), failed: [String] = [], logs: Int64 = 0, sims: Int64 = 0
+            for i in work where i.kind == .log {
+                DispatchQueue.main.async { self.deepStatus = "Emptying \(i.title)…" }
+                if self.isSafeLog(i.path) && self.emptyFile(i.path) { done.insert(i.id); logs += i.bytes } else { failed.append(i.title) }
+            }
+            for i in work where i.kind == .simRuntime {
+                DispatchQueue.main.async { self.deepStatus = "Removing \(i.title.lowercased())…" }
+                if let r = i.runtimeID, self.runTool("/usr/bin/xcrun", ["simctl", "runtime", "delete", r]).code == 0 { done.insert(i.id); sims += i.bytes } else { failed.append(i.title) }
+            }
+            for i in work where i.kind == .simDevices {
+                if self.runTool("/usr/bin/xcrun", ["simctl", "delete", "unavailable"]).code == 0 { done.insert(i.id); sims += i.bytes } else { failed.append(i.title) }
+            }
+            var cats: [(id: String, name: String, bytes: Int64)] = []
+            if logs > 0 { cats.append(("deep_logs", "Runaway log files", logs)) }
+            if sims > 0 { cats.append(("deep_simulators", "Old iPhone simulators", sims)) }
+            let total = logs + sims
+            if total > 0 { self.reportCleanup(bytes: total, categories: cats, trigger: "manual") }
+            DispatchQueue.main.async {
+                self.readDisk()
+                self.lastFreed = max(self.freeGB - before, 0); self.totalFreed += self.lastFreed ?? 0
+                self.deepItems.removeAll { done.contains($0.id) }
+                self.deepSelected.subtract(done)
+                self.isDeepCleaning = false; self.deepStatus = ""
+                if total > 0 {
+                    self.add("checkmark.seal.fill", "Deep clean cleared \(fmt(total))")
+                    self.notify("Deep clean done 🐾 Cleared \(fmt(total)) — you now have \(self.freeGB) GB free.")
+                }
+                if !failed.isEmpty { self.add("exclamationmark.circle", "Couldn't clear: \(failed.joined(separator: ", "))") }
             }
         }
     }
@@ -1164,6 +1436,7 @@ struct MimoPanel: View {
                 case .overview: OverviewTab()
                 case .review: ReviewTab()
                 case .places: PlacesTab()
+                case .deep: DeepTab()
                 case .settings: SettingsTab()
                 }
             }
@@ -1381,6 +1654,72 @@ struct ReviewTab: View {
     }
 }
 
+struct DeepTab: View {
+    @EnvironmentObject var mimo: Mimo
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Deep clean").font(.headline)
+                Text("Looks past everyday caches for big hidden things: log files that have grown out of control and old iPhone simulators. Nothing goes until you tick it and click Clean.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            if mimo.isDeepScanning || mimo.isDeepCleaning {
+                HStack(spacing: 8) { ProgressView().controlSize(.small); Text(mimo.deepStatus).font(.callout) }
+                    .padding(10).frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 10).fill(Color.blue.opacity(0.1)))
+                Spacer()
+            } else if mimo.deepItems.isEmpty {
+                if mimo.deepScanned {
+                    Label("Nothing big is hiding. Your Mac looks tidy 🐾", systemImage: "checkmark.seal.fill").font(.callout).foregroundStyle(.green)
+                }
+                Button { mimo.deepScan() } label: { Label(mimo.deepScanned ? "Scan again" : "Start deep scan", systemImage: "magnifyingglass") }
+                    .buttonStyle(.borderedProminent)
+                Text("Takes a minute or two. Mimo only reads while scanning.").font(.caption2).foregroundStyle(.tertiary)
+                if !mimo.fullDiskAccess {
+                    Text("Tip: give Mimo Full Disk Access in System Settings › Privacy & Security so I can also look in Documents, Desktop and Downloads.")
+                        .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer()
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) { ForEach(mimo.deepItems) { row($0) } }
+                }
+                Divider()
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("\(fmt(mimo.deepSelectedBytes)) selected").font(.callout.weight(.semibold))
+                        Text("of \(fmt(mimo.deepFoundBytes)) found").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Scan again") { mimo.deepScan() }
+                    Button("Clean selected") { mimo.deepClean() }
+                        .buttonStyle(.borderedProminent).disabled(mimo.deepSelected.isEmpty || mimo.isCleaning)
+                }
+            }
+        }
+    }
+
+    func row(_ i: DeepItem) -> some View {
+        let on = Binding(get: { mimo.deepSelected.contains(i.id) },
+                         set: { if $0 { mimo.deepSelected.insert(i.id) } else { mimo.deepSelected.remove(i.id) } })
+        let icon: String = { switch i.kind { case .log: return "doc.text.fill"; case .simDevices, .simRuntime, .oldSimDownload: return "iphone" } }()
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .top) {
+                Toggle(isOn: on) { Label(i.title, systemImage: icon).font(.callout.weight(.medium)).lineLimit(1) }.toggleStyle(.checkbox)
+                Spacer()
+                Text(fmt(i.bytes)).font(.callout.monospacedDigit())
+            }
+            Text(i.detail).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).padding(.leading, 22)
+            if i.needsPassword {
+                Label("macOS will ask for your Mac password", systemImage: "lock.fill").font(.caption2).foregroundStyle(.orange).padding(.leading, 22)
+            }
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 10).fill(Color.secondary.opacity(0.07)))
+        .contextMenu { if !i.path.isEmpty { Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: i.path)]) } } }
+    }
+}
+
 struct PlacesTab: View {
     @EnvironmentObject var mimo: Mimo
     var body: some View {
@@ -1504,6 +1843,8 @@ struct PlacesTab: View {
                     Text(covered.name).font(.caption2).foregroundStyle(.teal).lineLimit(1)
                 } else if added {
                     Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).help("Already one of your places")
+                } else if let why = mimo.protectionReason(f.path) {
+                    Image(systemName: "lock.fill").foregroundStyle(.secondary).help("Mimo won't clean this. \(why)")
                 } else {
                     Menu {
                         Button("Move files older than 30 days to the Bin") { mimo.addCustomPlace(path: f.path, clearEverything: false) }

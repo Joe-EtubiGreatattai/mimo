@@ -80,9 +80,9 @@ const notes = []; e.on('notify', (n) => notes.push(n.body));
   assert(report.body.categories.every((c) => !/thesis|IMG-/.test(JSON.stringify(c))), 'cleanup report has no file names');
   assert(report.body.categories.some((c) => c.id === 'whatsapp'), 'cleanup report has categories');
   // custom place
-  e.addCustomPlace(path.join(home, 'Videos'), false);
+  assert.strictEqual(e.addCustomPlace(path.join(home, 'Videos'), false), false, 'refuses a whole main folder'); e.addCustomPlace(path.join(home, 'Videos', 'Recordings'), false);
   assert(e.placesAll().some((p) => p.custom), 'custom place added');
-  e.removeCustomPlace('custom:' + path.join(home, 'Videos'));
+  e.removeCustomPlace('custom:' + path.join(home, 'Videos', 'Recordings'));
   // install ping + remote
   await e.reportInstall();
   const ping = calls.find((c) => c.url.endsWith('/installs'));
@@ -106,6 +106,11 @@ const notes = []; e.on('notify', (n) => notes.push(n.body));
   // settings persisted
   const saved = JSON.parse(fs.readFileSync(settingsFile, 'utf8'));
   assert.strictEqual(saved.cleanBelowGB, 25);
+  // Safety: AppData and the user folder itself can never become cleaning places
+  for (const bad of [process.env.USERPROFILE, path.join(process.env.USERPROFILE, 'AppData', 'Roaming', 'Google'), path.join(process.env.USERPROFILE, 'Documents')]) {
+    assert(e.protectionReason(bad), 'refuses ' + bad);
+  }
+  assert(!e.protectionReason(path.join(process.env.USERPROFILE, 'AppData', 'Local', 'Temp', 'junk')), 'allows a temp subfolder');
   console.log('ALL ENGINE TESTS PASSED', { findings: Object.keys(f), freed: e.lastFreed, notes: notes.length, activity: e.activity.length });
   fs.rmSync(root, { recursive: true, force: true });
 })().catch((err) => { console.error('TEST FAILED:', err.message); process.exit(1); });

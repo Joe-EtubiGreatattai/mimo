@@ -66,6 +66,18 @@ e.on('notify', () => {});
   await e.reportInstall();
   const ping = calls.find((c) => c.url.endsWith('/installs'));
   assert(ping && ping.body.platform === 'linux' && ping.body.osVersion && !/^Windows/.test(ping.body.osVersion), 'install ping says Linux: ' + (ping && ping.body.osVersion));
+  // Safety: folders that hold sign-ins can never become cleaning places
+  for (const bad of [home, H('.config'), H('.config/google-chrome'), H('.local/share/keyrings'), H('snap/firefox'), H('.ssh/x'), H('.codex/sessions'), H('.trae/storage'), H('Documents'), '/etc']) {
+    assert(e.protectionReason(bad), 'refuses ' + bad);
+    assert.strictEqual(e.addCustomPlace(bad, true), false);
+  }
+  assert(!e.protectionReason(H('code/app/build')), 'allows a project folder');
+  assert(!e.protectionReason(H('.cache/pip')), 'allows a cache folder');
+  e.addCustomPlace(H('code/app/build'), false);
+  assert(e.s.customPlaces.some((c) => c.paths[0] === H('code/app/build')));
+  e.s.customPlaces.push({ id: 'custom:' + H('.config'), name: '.config', paths: [H('.config')], mode: 'contents', custom: true });
+  e.removeDangerousPlaces();
+  assert(!e.s.customPlaces.some((c) => c.name === '.config'), 'removes a dangerous place added by an older version');
   console.log('ALL LINUX ENGINE TESTS PASSED', { findings: Object.keys(f), os: ping.body.osVersion });
   fs.rmSync(root, { recursive: true, force: true });
 })().catch((err) => { console.error('TEST FAILED:', err.message); process.exit(1); });
